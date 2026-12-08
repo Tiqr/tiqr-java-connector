@@ -10,7 +10,7 @@ The tiqr response has only 10^6 possible values, so `DefaultTiqrService#postAuth
 verifications with a `VerificationPolicy`:
 
 | Setting | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `maxAttemptsPerAuthentication` | 3 | Verifications per authentication, then the authentication is `FAILED` |
 | `authenticationTimeToLive` | 15 minutes | Authentications older than this can not be verified |
 | `freeConsecutiveFailures` | 3 | Consecutive failures of a user, across all authentications, before the user is blocked |
