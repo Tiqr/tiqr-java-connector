@@ -32,6 +32,10 @@ public class Registration implements Serializable {
     private Instant created;
     private Instant updated;
     private boolean useRegistrationId;
+    // Consecutive failed (or still pending) authentication verifications. Only updated atomically by the repository
+    private int consecutiveFailures;
+    // No authentication verifications are allowed before this moment
+    private Instant blockedUntil;
 
     public void validateForInitialEnrollment() {
         validateForPushNotification();

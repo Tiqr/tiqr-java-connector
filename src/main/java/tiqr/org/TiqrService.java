@@ -2,6 +2,9 @@ package tiqr.org;
 
 import tiqr.org.model.*;
 
+import java.time.Instant;
+import java.util.Optional;
+
 public interface TiqrService {
     /**
      * Start an enrollment. The enrollment will be persisted in order to check the status.
@@ -52,10 +55,26 @@ public interface TiqrService {
     Authentication startAuthentication(String userId, String userDisplayName, String eduIdAppBaseUrl, String serviceName, boolean sendPushNotification) throws TiqrException;
 
     /**
-     * Finish an authentication
-     * @param authenticationData form data posted by the Tiqr app
+     * Finish an authentication. The number of verifications is limited per authentication and per user, see
+     * {@link VerificationPolicy}.
+     * @param authenticationData form data posted by the Tiqr app or a manual response
+     * @throws TiqrBlockedException when the user is temporarily blocked after too many consecutive failures
+     * @throws TiqrException when the authentication can not be verified or the response is incorrect
      */
     void postAuthentication(AuthenticationData authenticationData) throws TiqrException;
+
+    /**
+     * @param userId the unique identifier of the User
+     * @return the moment until which the user is blocked for authentication verifications, empty if not blocked
+     */
+    Optional<Instant> blockedUntil(String userId);
+
+    /**
+     * Reset the consecutive failures and block of the user, e.g. after the user proved their identity with
+     * another strong authentication method.
+     * @param userId the unique identifier of the User
+     */
+    void resetBlock(String userId);
 
     /**
      * Method to poll the status of the authentication

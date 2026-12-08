@@ -25,6 +25,8 @@ public class Authentication implements Serializable {
     private AuthenticationStatus status;
     private String authenticationUrl;
     private boolean pushNotificationSend;
+    // Number of verification attempts reserved for this authentication. Only updated atomically by the repository
+    private int verificationAttempts;
     private Instant created;
     private Instant updated;
 

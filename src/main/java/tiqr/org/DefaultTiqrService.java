@@ -15,6 +15,7 @@ import tiqr.org.secure.Challenge;
 
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -31,6 +32,7 @@ public class DefaultTiqrService implements TiqrService {
     private final Service service;
     private final SecretCipher secretCipher;
     private final NotificationGateway notificationGateway;
+    private final VerificationPolicy verificationPolicy;
 
     public DefaultTiqrService(EnrollmentRepository enrollmentRepository,
                               RegistrationRepository registrationRepository,
@@ -39,12 +41,25 @@ public class DefaultTiqrService implements TiqrService {
                               String secret,
                               APNSConfiguration apnsConfiguration,
                               GCMConfiguration gcmConfiguration) {
+        this(enrollmentRepository, registrationRepository, authenticationRepository, service, secret,
+                apnsConfiguration, gcmConfiguration, VerificationPolicy.DEFAULT);
+    }
+
+    public DefaultTiqrService(EnrollmentRepository enrollmentRepository,
+                              RegistrationRepository registrationRepository,
+                              AuthenticationRepository authenticationRepository,
+                              Service service,
+                              String secret,
+                              APNSConfiguration apnsConfiguration,
+                              GCMConfiguration gcmConfiguration,
+                              VerificationPolicy verificationPolicy) {
         this.enrollmentRepository = enrollmentRepository;
         this.registrationRepository = registrationRepository;
         this.authenticationRepository = authenticationRepository;
         this.service = service;
         this.secretCipher = new SecretCipher(secret);
         this.notificationGateway = new NotificationGateway(apnsConfiguration, gcmConfiguration);
+        this.verificationPolicy = verificationPolicy;
     }
 
     @Override
@@ -185,32 +200,97 @@ public class DefaultTiqrService implements TiqrService {
         return authenticationRepository.save(authentication);
     }
 
+    /*
+     * The response has only 10^6 possible values. Every verification is therefore first reserved atomically, both for
+     * the authentication (maxAttemptsPerAuthentication) and for the user across all authentications
+     * (consecutiveFailures with an exponential block), and only then the response is verified. Concurrent requests
+     * can not get more verifications than reserved.
+     */
     @Override
     public void postAuthentication(AuthenticationData authenticationData) throws TiqrException {
-        Authentication authentication = authenticationRepository.findAuthenticationBySessionKey(authenticationData.getSessionKey())
-                .orElseThrow(() -> new TiqrException("No authentication found with session key: " + authenticationData.getSessionKey()));
+        String sessionKey = authenticationData.getSessionKey();
+        Authentication authentication = authenticationRepository.findAuthenticationBySessionKey(sessionKey)
+                .orElseThrow(() -> new TiqrException("No authentication found with session key: " + sessionKey));
 
-        if (!List.of(AuthenticationStatus.PENDING, AuthenticationStatus.SUSPENDED).contains(authentication.getStatus())) {
+        if (!isVerifiable(authentication.getStatus())) {
             throw new TiqrException("Authentication can only be called when the status is PENDING or SUSPENDED. Current status is " + authentication.getStatus());
         }
+        Instant now = Instant.now();
+        Instant createdAfter = now.minus(verificationPolicy.authenticationTimeToLive());
+        if (authentication.getCreated() == null || !authentication.getCreated().isAfter(createdAfter)) {
+            throw new TiqrException("Authentication is expired for user: " + authentication.getUserID());
+        }
 
-        Registration registration = registrationRepository.findRegistrationByUserId(authentication.getUserID())
-                .orElseThrow(() -> new TiqrException("No authentication found user: " + authentication.getUserID()));
+        String userID = authentication.getUserID();
+        Registration registration = registrationRepository.findRegistrationByUserId(userID)
+                .orElseThrow(() -> new TiqrException("No authentication found user: " + userID));
+
+        // The Tiqr app posts the identity of the registration, which must belong to the authentication
+        String postedUserId = authenticationData.getUserId();
+        if (StringUtils.hasText(postedUserId) && !postedUserId.equals(registration.getId()) && !postedUserId.equals(userID)) {
+            throw new TiqrException(String.format("Posted userId %s does not match the authentication of user %s", postedUserId, userID));
+        }
+
+        Instant blockedUntil = registration.getBlockedUntil();
+        if (blockedUntil != null && blockedUntil.isAfter(now)) {
+            throw new TiqrBlockedException("Authentication is blocked for user: " + userID, blockedUntil);
+        }
+
+        int maxAttempts = verificationPolicy.maxAttemptsPerAuthentication();
+        if (authenticationRepository.reserveVerificationAttempt(sessionKey, maxAttempts, createdAfter) == 0) {
+            authenticationRepository.failWhenAttemptsExhausted(sessionKey, maxAttempts, now);
+            throw new TiqrException("No verification attempts left for the authentication of user: " + userID);
+        }
+
+        // Count the verification as a failure in advance; a successful verification resets it
+        int consecutiveFailures = registration.getConsecutiveFailures();
+        int newConsecutiveFailures = consecutiveFailures + 1;
+        Duration blockDuration = verificationPolicy.blockDuration(newConsecutiveFailures);
+        Instant newBlockedUntil = blockDuration.isZero() ? null : now.plus(blockDuration);
+        if (registrationRepository.compareAndSetConsecutiveFailures(userID, consecutiveFailures, newConsecutiveFailures, newBlockedUntil) == 0) {
+            throw new TiqrException("Concurrent authentication verification for user: " + userID);
+        }
 
         String decryptedSecret = secretCipher.decrypt(registration.getSecret());
-        Challenge.verifyOcra(decryptedSecret, authentication.getChallenge(), authentication.getSessionKey(), authenticationData.getResponse());
+        try {
+            Challenge.verifyOcra(decryptedSecret, authentication.getChallenge(), authentication.getSessionKey(), authenticationData.getResponse());
+        } catch (RuntimeException e) {
+            authenticationRepository.failWhenAttemptsExhausted(sessionKey, maxAttempts, Instant.now());
+            LOG.info(String.format("Incorrect tiqr response for user %s, consecutive failures %s",
+                    userID, newConsecutiveFailures));
+            throw new TiqrException("User used an incorrect tiqr response");
+        }
+
+        if (authenticationRepository.updateVerifiableStatus(sessionKey, AuthenticationStatus.SUCCESS.name(), Instant.now()) == 0) {
+            throw new TiqrException("Authentication is no longer verifiable for user: " + userID);
+        }
 
         String notificationAddress = authenticationData.getNotificationAddress();
         if (StringUtils.hasText(notificationAddress) && !notificationAddress.equals(registration.getNotificationAddress())) {
             registration.setNotificationAddress(notificationAddress);
         }
+        registration.setConsecutiveFailures(0);
+        registration.setBlockedUntil(null);
         registration.setUpdated(Instant.now());
         registrationRepository.save(registration);
 
-        authentication.update(AuthenticationStatus.SUCCESS);
-        authenticationRepository.save(authentication);
+        LOG.debug("Finished authentication for " + userID);
+    }
 
-        LOG.debug("Finished authentication for " + authentication.getUserID());
+    @Override
+    public Optional<Instant> blockedUntil(String userId) {
+        return registrationRepository.findRegistrationByUserId(userId)
+                .map(Registration::getBlockedUntil)
+                .filter(blockedUntil -> blockedUntil.isAfter(Instant.now()));
+    }
+
+    @Override
+    public void resetBlock(String userId) {
+        registrationRepository.resetConsecutiveFailures(userId);
+    }
+
+    private boolean isVerifiable(AuthenticationStatus status) {
+        return List.of(AuthenticationStatus.PENDING, AuthenticationStatus.SUSPENDED).contains(status);
     }
 
     @Override
@@ -223,8 +303,10 @@ public class DefaultTiqrService implements TiqrService {
     public Authentication suspendAuthentication(String sessionKey) throws TiqrException {
         Authentication authentication = authenticationRepository.findAuthenticationBySessionKey(sessionKey)
                 .orElseThrow(() -> new TiqrException("No authentication found with session key: " + sessionKey));
-        authentication.update(AuthenticationStatus.SUSPENDED);
-        authenticationRepository.save(authentication);
+        // Atomic update, a save would overwrite the verificationAttempts with a stale value
+        if (authenticationRepository.updateVerifiableStatus(sessionKey, AuthenticationStatus.SUSPENDED.name(), Instant.now()) == 1) {
+            authentication.update(AuthenticationStatus.SUSPENDED);
+        }
         return authentication;
     }
 
